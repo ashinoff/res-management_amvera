@@ -105,19 +105,10 @@ cloudinary.config({
   api_secret: process.env.CLOUDINARY_API_SECRET
 });
 
-// Вложения: фото, PDF и таблицы Excel — выгрузки профиля напряжения из счётчика.
-// Браузер не всегда знает тип .xls/.csv (application/octet-stream) — смотрим и на расширение.
-const ATTACH_MIMES = new Set([
-  'image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'application/pdf',
-  'application/vnd.ms-excel', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'text/csv',
-]);
-const ATTACH_EXT = /\.(jpe?g|png|gif|pdf|xls|xlsx|csv)$/i;
-function isAllowedAttachment(file) {
-  const name = Buffer.from(file.originalname || '', 'latin1').toString('utf8');
-  if (!ATTACH_EXT.test(name)) return false;
-  return ATTACH_MIMES.has(file.mimetype) || file.mimetype === 'application/octet-stream' || /excel|spreadsheet|csv/i.test(file.mimetype);
-}
-// В Cloudinary картинка — 'image', всё остальное (PDF, Excel) — 'raw'. По public_id (с расширением).
+// Вложения к мероприятиям: только фото и PDF.
+const ATTACH_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'application/pdf']);
+const isAllowedAttachment = (file) => ATTACH_MIMES.has(file.mimetype);
+// В Cloudinary картинка — 'image', PDF — 'raw'. По public_id (с расширением).
 const isImageId = (id) => /\.(jpe?g|png|gif|webp)$/i.test(String(id || ''));
 const cloudType = (id) => (isImageId(id) ? 'image' : 'raw');
 
@@ -134,7 +125,7 @@ const upload = multer({
     } else {
       // 400 с понятным текстом (обработчик ошибок внизу), а не «Ошибка сервера (код 500)»
       const name = Buffer.from(file.originalname || '', 'latin1').toString('utf8');
-      cb(Object.assign(new Error(`Такой файл нельзя приложить: ${name}. Можно фото (JPG, PNG), PDF и таблицы Excel (XLS, XLSX, CSV).`), { status: 400 }));
+      cb(Object.assign(new Error(`Файл «${name}» не подходит. К мероприятиям можно приложить только фото (JPG, PNG, GIF) или PDF.`), { status: 400 }));
     }
   }
 });
@@ -173,7 +164,7 @@ function computePhashes(buffer, mime) {
 
 // Функция загрузки в Cloudinary
 async function uploadToCloudinary(file, type = 'doc') {
-  const isPdf = !file.mimetype.startsWith('image/');   // PDF и Excel — документом (raw), без ужатия
+  const isPdf = file.mimetype === 'application/pdf';
   // Считаем pHash параллельно с заливкой — не удлиняем загрузку последовательно.
   const phashesPromise = computePhashes(file.buffer, file.mimetype);
 
@@ -216,7 +207,7 @@ async function uploadToCloudinary(file, type = 'doc') {
     
     console.log('=== UPLOADING TO CLOUDINARY ===');
     console.log('Original name (UTF-8):', originalNameUtf8);
-    console.log('Type:', isPdf ? `${file.mimetype} (raw)` : 'Image');
+    console.log('Type:', isPdf ? 'PDF (raw)' : 'Image');
     
     const uploadStream = cloudinary.uploader.upload_stream(
       uploadOptions,
