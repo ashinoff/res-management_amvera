@@ -105,6 +105,22 @@ cloudinary.config({
   api_secret: process.env.CLOUDINARY_API_SECRET
 });
 
+// Вложения: фото, PDF и таблицы Excel — выгрузки профиля напряжения из счётчика.
+// Браузер не всегда знает тип .xls/.csv (application/octet-stream) — смотрим и на расширение.
+const ATTACH_MIMES = new Set([
+  'image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'application/pdf',
+  'application/vnd.ms-excel', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'text/csv',
+]);
+const ATTACH_EXT = /\.(jpe?g|png|gif|pdf|xls|xlsx|csv)$/i;
+function isAllowedAttachment(file) {
+  const name = Buffer.from(file.originalname || '', 'latin1').toString('utf8');
+  if (!ATTACH_EXT.test(name)) return false;
+  return ATTACH_MIMES.has(file.mimetype) || file.mimetype === 'application/octet-stream' || /excel|spreadsheet|csv/i.test(file.mimetype);
+}
+// В Cloudinary картинка — 'image', всё остальное (PDF, Excel) — 'raw'. По public_id (с расширением).
+const isImageId = (id) => /\.(jpe?g|png|gif|webp)$/i.test(String(id || ''));
+const cloudType = (id) => (isImageId(id) ? 'image' : 'raw');
+
 // Используем обычный multer с памятью
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -113,18 +129,12 @@ const upload = multer({
     files: 5
   },
   fileFilter: (req, file, cb) => {
-    const allowedMimes = [
-      'image/jpeg',
-      'image/jpg',
-      'image/png',
-      'image/gif',
-      'application/pdf'
-    ];
-    
-    if (allowedMimes.includes(file.mimetype)) {
+    if (isAllowedAttachment(file)) {
       cb(null, true);
     } else {
-      cb(new Error(`Тип файла ${file.mimetype} не поддерживается`));
+      // 400 с понятным текстом (обработчик ошибок внизу), а не «Ошибка сервера (код 500)»
+      const name = Buffer.from(file.originalname || '', 'latin1').toString('utf8');
+      cb(Object.assign(new Error(`Такой файл нельзя приложить: ${name}. Можно фото (JPG, PNG), PDF и таблицы Excel (XLS, XLSX, CSV).`), { status: 400 }));
     }
   }
 });
@@ -163,7 +173,7 @@ function computePhashes(buffer, mime) {
 
 // Функция загрузки в Cloudinary
 async function uploadToCloudinary(file, type = 'doc') {
-  const isPdf = file.mimetype === 'application/pdf';
+  const isPdf = !file.mimetype.startsWith('image/');   // PDF и Excel — документом (raw), без ужатия
   // Считаем pHash параллельно с заливкой — не удлиняем загрузку последовательно.
   const phashesPromise = computePhashes(file.buffer, file.mimetype);
 
@@ -206,7 +216,7 @@ async function uploadToCloudinary(file, type = 'doc') {
     
     console.log('=== UPLOADING TO CLOUDINARY ===');
     console.log('Original name (UTF-8):', originalNameUtf8);
-    console.log('Type:', isPdf ? 'PDF (raw)' : 'Image');
+    console.log('Type:', isPdf ? `${file.mimetype} (raw)` : 'Image');
     
     const uploadStream = cloudinary.uploader.upload_stream(
       uploadOptions,
@@ -242,7 +252,7 @@ async function cleanupCloudinary(publicIds) {
   console.log(`🧹 Cleaning up ${publicIds.length} Cloudinary files...`);
   await Promise.allSettled(publicIds.map(id =>
     cloudinary.uploader.destroy(id, {
-      resource_type: id.toLowerCase().endsWith('.pdf') ? 'raw' : 'image'
+      resource_type: cloudType(id)
     })
   ));
 }
@@ -255,8 +265,8 @@ async function purgeCloudinary(publicIds) {
   if (!publicIds || !publicIds.length) return result;
   const uniq = [...new Set(publicIds)];
   const groups = [
-    ['image', uniq.filter(id => !id.toLowerCase().endsWith('.pdf'))],
-    ['raw', uniq.filter(id => id.toLowerCase().endsWith('.pdf'))]
+    ['image', uniq.filter(id => isImageId(id))],
+    ['raw', uniq.filter(id => !isImageId(id))]
   ];
   for (const [rtype, ids] of groups) {
     for (let i = 0; i < ids.length; i += 100) {
@@ -6439,7 +6449,7 @@ async function handleFileProxy(req, res) {
     const originalName = parsed.name || 'file';
     const inline = parsed.inline;
 
-    const isPdf = publicId.toLowerCase().endsWith('.pdf');
+    const isPdf = !isImageId(publicId);   // PDF и Excel хранятся как raw
     const primary = isPdf ? 'raw' : 'image';
     const alt = isPdf ? 'image' : 'raw';
     const withoutExt = publicId.replace(/\.[^/.]+$/, '');
@@ -6831,7 +6841,11 @@ app.use((error, req, res, next) => {
         error: 'Файл слишком большой. Максимальный размер: 10MB'
       });
     }
+    if (error.code === 'LIMIT_FILE_COUNT' || error.code === 'LIMIT_UNEXPECTED_FILE') {
+      return res.status(400).json({ error: 'Не больше 5 файлов' });
+    }
   }
+  if (error && error.status === 400) return res.status(400).json({ error: error.message });
   next(error);
 });
 
@@ -7341,8 +7355,7 @@ app.delete('/api/admin/files/:public_id',
       console.log(`🗑️ Attempting to delete file: ${publicId}`);
       
       // ИСПРАВЛЕНО: определяем resource_type по расширению файла
-      const isPdf = publicId.toLowerCase().endsWith('.pdf');
-      const resourceType = isPdf ? 'raw' : 'image';
+      const resourceType = cloudType(publicId);
       
       console.log(`Resource type: ${resourceType}`);
       

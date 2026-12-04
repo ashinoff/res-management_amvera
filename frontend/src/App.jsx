@@ -3420,7 +3420,7 @@ const loadNotifications = useCallback(async () => {
                   <input
                     type="file"
                     multiple
-                    accept="image/*,application/pdf"
+                    accept="image/*,application/pdf,.xls,.xlsx,.csv"
                     onChange={(e) => {
                       const files = Array.from(e.target.files).slice(0, 5);
                       setAttachedFiles(files);
@@ -3448,7 +3448,7 @@ const loadNotifications = useCallback(async () => {
                     </label>
                     <label className="attach-btn">
                       Выбрать из галереи/файл
-                      <input type="file" multiple accept="image/*,application/pdf" style={{ display: 'none' }}
+                      <input type="file" multiple accept="image/*,application/pdf,.xls,.xlsx,.csv" style={{ display: 'none' }}
                         onChange={(e) => { const inc = Array.from(e.target.files || []); setAttachedFiles(prev => [...prev, ...inc].slice(0, 5)); e.target.value = ''; }} />
                     </label>
                   </div>
@@ -4588,7 +4588,7 @@ function PowerOverload({ selectedRes }) {
                 {isRes && (
                   <div className="form-group">
                     <label>Фото/документы (макс. 5)</label>
-                    <input type="file" multiple accept="image/*,application/pdf"
+                    <input type="file" multiple accept="image/*,application/pdf,.xls,.xlsx,.csv"
                       onChange={(e) => setFiles(Array.from(e.target.files).slice(0, 5))} />
                     {files.length > 0 && <p className="muted">Выбрано файлов: {files.length}</p>}
                   </div>
