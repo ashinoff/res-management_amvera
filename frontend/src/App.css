@@ -795,18 +795,19 @@ text-align: left;
 }
 
 /* Отсчёт до перепроверки (карточка и детали «Ожидающих проверки АСКУЭ») */
+/* Оттенки зелёного из палитры меню: шалфей — ждём, мята — можно перепроверять. */
 .recheck-wait {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   margin-top: 6px;
-  padding: 2px 8px;
-  border-radius: 6px;
+  padding: 4px 10px;
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 650;
+  clip-path: polygon(6px 0, 100% 0, 100% calc(100% - 6px), calc(100% - 6px) 100%, 0 100%, 0 6px);
 }
-.recheck-wait--wait { color: var(--amber); background: var(--amber-bg); }
-.recheck-wait--ready { color: var(--green); background: var(--green-bg); }
+.recheck-wait--wait { color: #3d5d32; background: #dfeadc; }
+.recheck-wait--ready { color: #1f5a43; background: #c6e3d6; }
 
 .notification-pu {
   font-size: 18px;
@@ -8847,3 +8848,8 @@ button.pu-flag { cursor: pointer; margin-left: 0; justify-self: start; padding: 
 #root .pu-panel__close, .pu-panel .pu-panel__close { width: 44px !important; min-width: 44px; height: 44px; padding: 0 !important; flex: none; }
 .pu-panel__close svg { width: 22px; height: 22px; flex: none; }
 .sheet-panel .tech-pill { flex: none; padding: 6px 14px; font-size: 14px; }
+
+/* «Загрузить» в карточках «Ожидающих проверки АСКУЭ» — тёмная зелёная бирюза
+   (вместо охры): главное действие карточки, в тон отсчёту до перепроверки. */
+#root .btn-upload-orange.btn-upload--green { background: #2f6f57 !important; color: #fff !important; }
+#root .btn-upload-orange.btn-upload--green:hover:not(:disabled) { background: #275d49 !important; }

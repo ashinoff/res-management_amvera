@@ -3126,7 +3126,7 @@ const loadNotifications = useCallback(async () => {
               <div className="notification-actions-row">
                 <div className="notification-buttons">
                   <button 
-                    className="btn-upload-orange"  // Изменили класс
+                    className="btn-upload-orange btn-upload--green"
                     onClick={(e) => { e.stopPropagation(); handleFileUpload(data.puNumber, data, notif.resId); }}
                     disabled={uploadingPu === data.puNumber}
                     title="Загрузить файл"
