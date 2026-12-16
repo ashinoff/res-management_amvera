@@ -7,14 +7,16 @@ import csv
 import pandas as pd
 import re
 from collections import defaultdict
+from journal_common import parse_dt, parse_since, period_label, JournalSpan, finalize
 
 class RIMAnalyzer:
     def __init__(self):
         self.ru_months = ['Янв', 'Фев', 'Мар', 'Апр', 'Май', 'Июн', 
                           'Июл', 'Авг', 'Сен', 'Окт', 'Ноя', 'Дек']
     
-    def analyze_file(self, filepath):
+    def analyze_file(self, filepath, since=None):
         """Анализ файла журнала событий через промежуточный CSV"""
+        span = JournalSpan()
         try:
             # Читаем весь Excel файл без пропуска строк
             df = pd.read_excel(filepath, header=None)
@@ -75,6 +77,7 @@ class RIMAnalyzer:
                     # A(0) - Время, B(1) - Событие, C(2) - Напряжение, D(3) - %, E(4) - Продолжительность
                     datetime_str = str(row[0])
                     event = str(row[1])
+                    span.see(parse_dt(datetime_str))
                     
                     # Парсим числа с запятой
                     try:
@@ -96,11 +99,10 @@ class RIMAnalyzer:
                         continue
                     
                     # Извлекаем месяц из даты
-                    date_match = re.match(r'(\d{2})\.(\d{2})\.(\d{4})', datetime_str)
-                    if not date_match:
+                    dt = parse_dt(datetime_str)
+                    if dt is None:
                         no_date += 1
                         continue
-                    month = int(date_match.group(2))
                     
                     # Определяем фазу и тип события
                     phase = None
@@ -124,7 +126,7 @@ class RIMAnalyzer:
                         total_events += 1
                         events_data[event_type][phase].append({
                             'voltage': voltage,
-                            'month': month,
+                            'dt': dt,
                             'duration': duration
                         })
                         # Выводим первые несколько найденных событий
@@ -153,7 +155,7 @@ class RIMAnalyzer:
                     if count > 0:
                         print(f"{event_type} фаза {phase}: {count} событий", file=sys.stderr)
             
-            return self._generate_result(events_data)
+            return finalize(self._generate_result(events_data), events_data, self._generate_result, span, since)
             
         except Exception as e:
             return {
@@ -172,9 +174,7 @@ class RIMAnalyzer:
             events = events_data['overvoltage'][phase]
             if len(events) > 10:
                 has_errors = True
-                months = [e['month'] for e in events]
-                min_month, max_month = min(months), max(months)
-                period = self.ru_months[min_month-1] if min_month == max_month else f"{self.ru_months[min_month-1]}-{self.ru_months[max_month-1]}"
+                period = period_label(events, self.ru_months)
                 voltages = [e['voltage'] for e in events]
                 max_voltage = max(voltages)
                 min_voltage_in_overvoltage = min(voltages)
@@ -192,9 +192,7 @@ class RIMAnalyzer:
             events = events_data['undervoltage'][phase]
             if len(events) > 10:
                 has_errors = True
-                months = [e['month'] for e in events]
-                min_month, max_month = min(months), max(months)
-                period = self.ru_months[min_month-1] if min_month == max_month else f"{self.ru_months[min_month-1]}-{self.ru_months[max_month-1]}"
+                period = period_label(events, self.ru_months)
                 voltages = [e['voltage'] for e in events]
                 min_voltage = min(voltages)
                 max_voltage_in_undervoltage = max(voltages)
@@ -222,5 +220,5 @@ if __name__ == '__main__':
         sys.exit(1)
     
     analyzer = RIMAnalyzer()
-    result = analyzer.analyze_file(sys.argv[1])
+    result = analyzer.analyze_file(sys.argv[1], parse_since(sys.argv))
     print(json.dumps(result, ensure_ascii=False))

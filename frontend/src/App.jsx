@@ -9534,6 +9534,20 @@ function DeepWorkAnalysis() {
 
   const setF = (key, value) => setSettings(prev => ({ ...prev, [key]: value }));
 
+  // Бригады по РЭС (ResUnit.brigades): пусто — общее значение «Бригад ОВБ».
+  const [showBrigades, setShowBrigades] = useState(false);
+  const [brigadeMsg, setBrigadeMsg] = useState('');
+  const setResBrigades = (id, value) => setResList(list => list.map(r => r.id === id ? { ...r, brigades: value } : r));
+  const saveResBrigades = async (r) => {
+    try {
+      const resp = await api.put(`/api/res/${r.id}/brigades`, { brigades: r.brigades === '' || r.brigades == null ? null : Number(r.brigades) });
+      setResBrigades(r.id, resp.data.brigades);
+      setBrigadeMsg('');
+    } catch (e) {
+      setBrigadeMsg(e.response?.data?.error || 'Не удалось сохранить бригады');
+    }
+  };
+
   const analyze = async () => {
     setLoading(true); setError('');
     try {
@@ -9773,7 +9787,7 @@ function DeepWorkAnalysis() {
             <input type="number" min="1" max="60" value={settings.windowDays} onChange={e => setF('windowDays', e.target.value)} />
           </div>
           <div className="filter-group">
-            <label>Бригад ОВБ</label>
+            <label>Бригад ОВБ (общее)</label>
             <input type="number" min="1" max="100" value={settings.brigades} onChange={e => setF('brigades', e.target.value)} />
           </div>
           <div className="filter-group">
@@ -9796,7 +9810,29 @@ function DeepWorkAnalysis() {
               </button>
             </div>
           )}
+          <div className="filter-group">
+            <button className="export-btn" onClick={() => setShowBrigades(v => !v)}>
+              Бригады по РЭС
+            </button>
+          </div>
         </div>
+        {showBrigades && (
+          <div className="filter-row">
+            {resList.map(r => (
+              <div className="filter-group" key={r.id}>
+                <label>{r.name}</label>
+                <input type="number" min="1" max="100" placeholder={String(settings.brigades)}
+                  value={r.brigades ?? ''}
+                  onChange={e => setResBrigades(r.id, e.target.value)}
+                  onBlur={() => saveResBrigades(r)} />
+              </div>
+            ))}
+            <div className="filter-group">
+              <label>&nbsp;</label>
+              <span>{brigadeMsg || 'Пусто — общее значение. Сохраняется при выходе из поля.'}</span>
+            </div>
+          </div>
+        )}
       </div>
 
       {loading ? (
@@ -9835,7 +9871,7 @@ function DeepWorkAnalysis() {
                   </span>
                 </div>
                 <div className="problem-meta">
-                  <span>Закрыто <b>{r.totalClosed}</b> мероприятий по <b>{r.uniqueTp}</b> ТП; пик: <b>{r.capacity.maxTpInWindow}</b> ТП за {settings.windowDays} дн. при ёмкости {r.capacity.capacityLimit}{ratioTxt}</span>
+                  <span>Закрыто <b>{r.totalClosed}</b> мероприятий по <b>{r.uniqueTp}</b> ТП; пик: <b>{r.capacity.maxTpInWindow}</b> ТП за {settings.windowDays} дн. при ёмкости {r.capacity.capacityLimit}{r.capacity.brigades ? ` (${r.capacity.brigades} бр.)` : ''}{ratioTxt}</span>
                 </div>
                 <div className="da-details">
                     {r.reasons.length > 0 && (

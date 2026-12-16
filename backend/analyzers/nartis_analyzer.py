@@ -7,16 +7,18 @@ from collections import defaultdict
 import re
 import xlrd
 from datetime import datetime
+from journal_common import parse_dt, parse_since, period_label, JournalSpan, finalize
 
 class NartisAnalyzer:
     def __init__(self):
-        self.ru_months = ['Янв', 'Фев', 'Мар', 'Апр', 'Май', 'Июн', 
+        self.ru_months = ['Янв', 'Фев', 'Мар', 'Апр', 'Май', 'Июн',
                           'Июл', 'Авг', 'Сен', 'Окт', 'Ноя', 'Дек']
         self.UNDERVOLTAGE_THRESHOLD = 198
         self.OVERVOLTAGE_THRESHOLD = 242
-    
-    def analyze_file(self, filepath):
+
+    def analyze_file(self, filepath, since=None):
         """Анализ файла журнала событий Нартис"""
+        span = JournalSpan()
         try:
             events_data = {
                 'overvoltage': {'A': [], 'B': [], 'C': []},
@@ -66,7 +68,8 @@ class NartisAnalyzer:
                         continue
                     if datetime_str == 'Время' or event == 'Событие журнала напряжений':
                         continue
-                    
+                    span.see(parse_dt(datetime_str))
+
                     voltage_str = str(sheet.cell_value(row_idx, 2)).replace(',', '.') if sheet.cell_value(row_idx, 2) else "0"
                     
                     try:
@@ -94,10 +97,8 @@ class NartisAnalyzer:
                         print(f"Skipped: voltage {voltage} is 11.50 or 0", file=sys.stderr)
                         continue
                     
-                    date_match = re.match(r'(\d{2})\.(\d{2})\.(\d{4})', datetime_str)
-                    if date_match:
-                        month = int(date_match.group(2))
-                    else:
+                    dt = parse_dt(datetime_str)
+                    if dt is None:
                         print(f"Could not parse date from: {datetime_str}", file=sys.stderr)
                         continue
                     
@@ -125,15 +126,15 @@ class NartisAnalyzer:
                     if phase and event_type:
                         events_data[event_type][phase].append({
                             'voltage': voltage,
-                            'month': month,
+                            'dt': dt,
                             'duration': duration
                         })
-                        
+
                 except Exception as e:
                     print(f"Error in row {row_idx}: {str(e)}", file=sys.stderr)
                     continue
-            
-            return self._generate_result(events_data)
+
+            return finalize(self._generate_result(events_data), events_data, self._generate_result, span, since)
             
         except xlrd.biffh.XLRDError as e:
             return {
@@ -162,14 +163,7 @@ class NartisAnalyzer:
             events = events_data['overvoltage'][phase]
             if len(events) > 10:
                 has_errors = True
-                months = [e['month'] for e in events]
-                min_month = min(months)
-                max_month = max(months)
-                
-                if min_month == max_month:
-                    period = self.ru_months[min_month-1]
-                else:
-                    period = f"{self.ru_months[min_month-1]}-{self.ru_months[max_month-1]}"
+                period = period_label(events, self.ru_months)
                 
                 voltages = [e['voltage'] for e in events]
                 max_voltage = max(voltages)
@@ -195,14 +189,7 @@ class NartisAnalyzer:
             events = events_data['undervoltage'][phase]
             if len(events) > 10:
                 has_errors = True
-                months = [e['month'] for e in events]
-                min_month = min(months)
-                max_month = max(months)
-                
-                if min_month == max_month:
-                    period = self.ru_months[min_month-1]
-                else:
-                    period = f"{self.ru_months[min_month-1]}-{self.ru_months[max_month-1]}"
+                period = period_label(events, self.ru_months)
                 
                 voltages = [e['voltage'] for e in events]
                 min_voltage = min(voltages)
@@ -248,7 +235,7 @@ if __name__ == '__main__':
     
     try:
         analyzer = NartisAnalyzer()
-        result = analyzer.analyze_file(sys.argv[1])
+        result = analyzer.analyze_file(sys.argv[1], parse_since(sys.argv))
         print(json.dumps(result, ensure_ascii=False))
     except Exception as e:
         print(json.dumps({'success': False, 'error': str(e)}))

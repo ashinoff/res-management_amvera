@@ -324,6 +324,11 @@ const ResUnit = sequelize.define('ResUnit', {
     type: DataTypes.STRING,
     allowNull: false,
     unique: true
+  },
+  // Бригад ОВБ в РЭС — ёмкость для «Глубокого анализа» (NULL = общее значение из настроек)
+  brigades: {
+    type: DataTypes.INTEGER,
+    allowNull: true
   }
 });
 
@@ -1562,6 +1567,24 @@ app.get('/api/res/list', authenticateToken, async (req, res) => {
   }
 });
 
+// Бригад ОВБ в РЭС (ёмкость «Глубокого анализа»). Пусто/null — общее значение.
+app.put('/api/res/:id/brigades', authenticateToken, requirePerm('deep_analysis_view'), async (req, res) => {
+  try {
+    if (!req.user.allRes) return res.status(403).json({ error: 'Только для пользователей всех РЭС' });
+    const raw = req.body?.brigades;
+    const n = raw === null || raw === '' || raw === undefined ? null : Number(raw);
+    if (n !== null && !(Number.isInteger(n) && n >= 1 && n <= 100)) {
+      return res.status(400).json({ error: 'Бригад — целое число от 1 до 100 (или пусто)' });
+    }
+    const unit = await ResUnit.findByPk(req.params.id);
+    if (!unit) return res.status(404).json({ error: 'РЭС не найден' });
+    await unit.update({ brigades: n });
+    res.json({ id: unit.id, brigades: unit.brigades });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 // 3. ПОЛУЧЕНИЕ СТРУКТУРЫ СЕТИ
 app.get('/api/network/structure/:resId?', authenticateToken, async (req, res) => {
   try {
@@ -2758,6 +2781,12 @@ app.get('/api/notifications', authenticateToken, async (req, res) => {
 
 // 8. ВЫПОЛНЕНИЕ МЕРОПРИЯТИЙ
 const ESCALATION_MIN_WORDS = 15;
+// «Устранено» по перепроверке засчитываем, только если после мероприятий прошло
+// столько дней: журнал за день-два после работ ничего не доказывает.
+const RECHECK_MIN_DAYS = (() => {
+  const n = Number(process.env.RECHECK_MIN_DAYS);
+  return Number.isFinite(n) && n >= 0 ? n : 7;
+})();
 
 app.post('/api/notifications/:id/complete-work', 
   authenticateToken, 
@@ -4921,6 +4950,7 @@ async function analyzeFile(filePath, type, originalFileName = null, requiredPeri
     let output = '';
     let errorOutput = '';
     let done = false, current = null;
+    let recheckSince = null; // дата мероприятий, если файл — перепроверка (см. конец функции)
 
     // Оборачиваем resolve: единожды + гасим таймаут (в теле onClose много resolve).
     const _resolve = resolve;
@@ -4944,7 +4974,7 @@ async function analyzeFile(filePath, type, originalFileName = null, requiredPeri
       
       try {
         // Парсим результат от Python
-        const result = JSON.parse(output);
+        let result = JSON.parse(output);
         
         if (result.success) {
           const processed = [];
@@ -4986,8 +5016,10 @@ async function analyzeFile(filePath, type, originalFileName = null, requiredPeri
 // Извлекаем период из текущего файла
 const currentPeriod = result.has_errors ? extractPeriodFromError(result.summary) : null;
 
-// Проверяем дубликаты ТОЛЬКО если текущий файл с ошибкой
-if (result.has_errors) {
+// Проверяем дубликаты ТОЛЬКО если текущий файл с ошибкой. Перепроверку не
+// проверяем: её журнал по-прежнему содержит старые события до работ, и тот же
+// текст ошибки отклонялся как «уже в обработке» — ПУ навсегда висел в ожидании.
+if (result.has_errors && !recheckSince) {
   // Ищем такую же ошибку в истории
   const sameErrorUpload = recentUploads.find(upload => 
     upload.errorSummary === result.summary && upload.hasErrors
@@ -5119,42 +5151,23 @@ if (result.has_errors) {
             // ПРОВЕРКА 1: Это перепроверка?
             if (lastCheckHistory && lastCheckHistory.status === 'awaiting_recheck') {
               
-              // ПРОВЕРКА ПЕРИОДА при перепроверке
-              if (result.has_errors) {
-                // Сначала проверим дату
-                const checkFromDate = lastCheckHistory.workCompletedDate;
-                if (checkFromDate) {
-                  const requiredDate = new Date(checkFromDate);
-                  const requiredMonth = requiredDate.getMonth() + 1;
-                  const requiredYear = requiredDate.getFullYear();
-                  
-                  const errorText = result.summary;
-                  const monthMap = {
-                    'Янв': 1, 'Фев': 2, 'Мар': 3, 'Апр': 4, 'Май': 5, 'Июн': 6,
-                    'Июл': 7, 'Авг': 8, 'Сен': 9, 'Окт': 10, 'Ноя': 11, 'Дек': 12
-                  };
-                  
-                  const monthPattern = /(Янв|Фев|Мар|Апр|Май|Июн|Июл|Авг|Сен|Окт|Ноя|Дек)/g;
-                  const foundMonths = errorText.match(monthPattern);
-                  
-                  if (foundMonths && foundMonths.length > 0) {
-                    const lastErrorMonth = foundMonths[foundMonths.length - 1];  // последний месяц в журнале
-                    const lastErrorMonthNum = monthMap[lastErrorMonth];
-  
-                    // Журнал должен включать данные ПОСЛЕ месяца выполнения работ
-                    if (lastErrorMonthNum < requiredMonth) {  // если последний месяц раньше требуемого
-    
-                      return resolve({
-                        processed: [{
-                          puNumber: fileName,
-                          status: 'wrong_period',
-                          error: `❌ Неверный период! Требуется журнал событий с ${requiredDate.toLocaleDateString('ru-RU')} по текущую дату. Журнал должен включать данные после ${getMonthName(requiredMonth)} ${requiredYear}!`
-                        }],
-                        errors: []
-                      });
-                    }
-                  }
-                }
+              // Перепроверку судим ТОЛЬКО по событиям после мероприятий: анализатор
+              // получил дату работ и посчитал их отдельно (result.since), с числом
+              // и годом. Раньше сравнивали один месяц по всему журналу: события до
+              // работ в том же месяце давали ложный провал, а работы в декабре при
+              // январском журнале — ложный «неверный период».
+              if (result.since) result = { ...result, ...result.since };
+              const workDate = new Date(lastCheckHistory.workCompletedDate);
+              const daysAfterWork = (Date.now() - workDate) / 86400000;
+              if (!result.has_errors && daysAfterWork < RECHECK_MIN_DAYS) {
+                return resolve({
+                  processed: [{
+                    puNumber: fileName,
+                    status: 'wrong_period',
+                    error: `❌ Рано для перепроверки: мероприятия ${workDate.toLocaleDateString('ru-RU')}, прошло ${Math.floor(daysAfterWork)} дн. Засчитать «устранено» можно не раньше чем через ${RECHECK_MIN_DAYS} дн. — загрузите журнал позже.`
+                  }],
+                  errors: []
+                });
               }
               
               // Удаляем уведомления АСКУЭ в любом случае
@@ -5447,7 +5460,13 @@ if (result.has_errors) {
     };
 
     const run = (cmd, isFallback) => {
-      const child = spawn(cmd, [scriptPath, filePath]);
+      // Дата мероприятий (местное время сервера, как в журналах счётчиков) —
+      // анализатор отдельно посчитает события после неё (перепроверка).
+      const p2 = (n) => String(n).padStart(2, '0');
+      const since = recheckSince
+        ? `${recheckSince.getFullYear()}-${p2(recheckSince.getMonth() + 1)}-${p2(recheckSince.getDate())}T${p2(recheckSince.getHours())}:${p2(recheckSince.getMinutes())}`
+        : null;
+      const child = spawn(cmd, since ? [scriptPath, filePath, since] : [scriptPath, filePath]);
       current = child;
       child.stdout.on('data', (data) => {
         output += data.toString();
@@ -5464,7 +5483,13 @@ if (result.has_errors) {
       });
       child.on('close', onClose);
     };
-    run('python3', false);
+    // Перепроверка ли это — тот же признак, что ниже в onClose: последняя запись
+    // истории ПУ ждёт перепроверки.
+    const puFromName = path.basename(originalFileName || filePath, path.extname(originalFileName || filePath));
+    CheckHistory.findOne({ where: { puNumber: puFromName }, order: [['createdAt', 'DESC']] })
+      .then(h => { if (h && h.status === 'awaiting_recheck' && h.workCompletedDate) recheckSince = new Date(h.workCompletedDate); })
+      .catch(e => console.error('Recheck lookup error:', e.message))
+      .finally(() => run('python3', false));
   });
 }
 
@@ -6928,6 +6953,8 @@ async function initializeDatabase() {
       `CREATE INDEX IF NOT EXISTS idx_escalation_status ON "Escalations" ("status", "resId")`,
       `CREATE INDEX IF NOT EXISTS idx_escalation_line ON "Escalations" ("networkStructureId")`,
       // Источник ряда и дата обновления профиля на секции (для модалки техучёта)
+      // Бригад ОВБ по РЭС для «Глубокого анализа» (NULL = общее из настроек анализа)
+      `ALTER TABLE "ResUnits" ADD COLUMN IF NOT EXISTS "brigades" INTEGER`,
       `ALTER TABLE "TpSections" ADD COLUMN IF NOT EXISTS "lastProfileSource" VARCHAR(10)`,
       `ALTER TABLE "TpSections" ADD COLUMN IF NOT EXISTS "lastProfileAt" TIMESTAMP WITH TIME ZONE`,
       // Данные АСКУЭ (значки в карточке секции) и снимок на кейсе перегруза.
@@ -8715,8 +8742,6 @@ app.get('/api/analytics/work-quality', authenticateToken, requirePerm('deep_anal
     const windowDays  = numParam(req.query.windowDays, 4, 1, 60);
     const brigades    = numParam(req.query.brigades, 3, 1, 100);
     const perBrigade  = numParam(req.query.perBrigade, 5, 1, 100);
-    const batchMinutes = numParam(req.query.batchMinutes, 60, 1, 1440);
-    const batchCount   = numParam(req.query.batchCount, 10, 2, 1000);
     // fastDays — за сколько дней после проверки закрытие считаем «мгновенным»
     // (для выездных мероприятий физически невыполнимо), дефолт 1.
     const fastDays     = numParam(req.query.fastDays, 1, 0, 60);
@@ -8734,27 +8759,27 @@ app.get('/api/analytics/work-quality', authenticateToken, requirePerm('deep_anal
 
     const records = await CheckHistory.findAll({
       where,
-      attributes: ['id', 'resId', 'puNumber', 'tpName', 'vlName', 'resComment',
-        'attachments', 'initialCheckDate', 'workCompletedDate', 'recheckDate',
+      attributes: ['id', 'resId', 'puNumber', 'tpName', 'vlName', 'position', 'initialError',
+        'resComment', 'attachments', 'initialCheckDate', 'workCompletedDate', 'recheckDate',
         'recheckResult', 'status', 'failureCount'],
-      include: [{ model: ResUnit, attributes: ['id', 'name'] }]
+      include: [{ model: ResUnit, attributes: ['id', 'name', 'brigades'] }]
     });
 
     const params = {
       resId: resIdFilter, dateFrom: from.toISOString(), dateTo: to.toISOString(),
-      windowDays, brigades, perBrigade, batchMinutes, batchCount, fastDays
+      windowDays, brigades, perBrigade, fastDays
     };
     if (records.length === 0) return res.json({ params, rows: [] });
 
-    // Группировка по РЭС
+    // Группировка по РЭС. Бригады — свои у РЭС (ResUnit.brigades), иначе общее
+    // значение из настроек: одна норма на все РЭС делала крупные РЭС «красными».
     const byRes = new Map();
     for (const r of records) {
-      if (!byRes.has(r.resId)) byRes.set(r.resId, { resId: r.resId, resName: r.ResUnit?.name || '—', items: [] });
+      if (!byRes.has(r.resId)) byRes.set(r.resId, { resId: r.resId, resName: r.ResUnit?.name || '—', brigades: r.ResUnit?.brigades || brigades, items: [] });
       byRes.get(r.resId).items.push(r);
     }
 
     const periodDays = Math.max(1, Math.round((to - from) / 86400000));
-    const capacityLimit = brigades * perBrigade * windowDays;
 
     const parseAtt = (a) => {
       if (!a) return [];
@@ -8787,6 +8812,7 @@ app.get('/api/analytics/work-quality', authenticateToken, requirePerm('deep_anal
       const totalClosed = items.length;
       const uniqueTp = new Set(items.map(x => x.tpName)).size;
       const closes = items.map(x => ({ t: new Date(x.workCompletedDate), tp: x.tpName }));
+      const capacityLimit = g.brigades * perBrigade * windowDays;
 
       // 1) capacity — скользящее окно windowDays календарных дней, макс уникальных ТП.
       let maxTpInWindow = 0, windowStart = null;
@@ -8804,7 +8830,7 @@ app.get('/api/analytics/work-quality', authenticateToken, requirePerm('deep_anal
       //    считаем день, в который закрыто больше дневной ёмкости РЭС
       //    (dailyCap = бригады × план ТП/бригаду). Внутри — реестр ТП с ВЛ,
       //    датой ошибки, датой закрытия и текущим состоянием.
-      const dailyCap = Math.max(1, brigades * perBrigade);
+      const dailyCap = Math.max(1, g.brigades * perBrigade);
       const byDay = new Map(); // dayKey -> item[]
       for (const x of items) {
         const key = dayKey(x.workCompletedDate);
@@ -8889,7 +8915,11 @@ app.get('/api/analytics/work-quality', authenticateToken, requirePerm('deep_anal
       // 5b) visualDuplicates — ВИЗУАЛЬНЫЕ дубли по перцептивному хешу (pHash):
       //     тот же кадр даже при другом имени/размере или внутри PDF. Кластеризуем
       //     по расстоянию Хэмминга; группа на ≥2 РАЗНЫХ ТП — подозрительна.
-      const PHASH_THRESHOLD = 6; // из 64 бит
+      // PDF хешируется рендером страницы целиком, и страницы одного бланка акта
+      // почти одинаковы — для PDF только точное совпадение и только с PDF.
+      const PHASH_THRESHOLD = 6; // из 64 бит, для фото
+      const PHASH_THRESHOLD_PDF = 0;
+      const attIsPdf = (att) => /\.pdf$/i.test(att.original_name || '') || /\.pdf$/i.test(att.public_id || '') || att.mime_type === 'application/pdf';
       const hamHex = (a, b) => {
         let x;
         try { x = BigInt('0x' + a) ^ BigInt('0x' + b); } catch { return 64; }
@@ -8901,7 +8931,7 @@ app.get('/api/analytics/work-quality', authenticateToken, requirePerm('deep_anal
         for (const att of parseAtt(x.attachments)) {
           const phs = Array.isArray(att.phashes) ? att.phashes : [];
           for (const ph of phs) {
-            if (typeof ph === 'string' && ph.length >= 8) phEntries.push({ ph, tpName: x.tpName, rec: recOf(x), att });
+            if (typeof ph === 'string' && ph.length >= 8) phEntries.push({ ph, tpName: x.tpName, rec: recOf(x), att, isPdf: attIsPdf(att), fileKey: att.original_name && att.size != null ? `${att.original_name}|${att.size}` : `id:${att.public_id || att.url || phEntries.length}` });
           }
         }
         if (phEntries.length > 4000) break; // предохранитель от тяжёлой кластеризации
@@ -8909,18 +8939,20 @@ app.get('/api/analytics/work-quality', authenticateToken, requirePerm('deep_anal
       const phClusters = [];
       for (const e of phEntries) {
         let cl = null;
-        for (const c of phClusters) { if (hamHex(c.rep, e.ph) <= PHASH_THRESHOLD) { cl = c; break; } }
-        if (!cl) { cl = { rep: e.ph, tps: new Set(), records: [], sample: null, isPdf: false }; phClusters.push(cl); }
+        const limit = e.isPdf ? PHASH_THRESHOLD_PDF : PHASH_THRESHOLD;
+        for (const c of phClusters) { if (c.isPdf === e.isPdf && hamHex(c.rep, e.ph) <= limit) { cl = c; break; } }
+        if (!cl) { cl = { rep: e.ph, tps: new Set(), records: [], sample: null, isPdf: e.isPdf, fileKeys: new Set() }; phClusters.push(cl); }
         cl.tps.add(e.tpName);
         cl.records.push(e.rec);
+        cl.fileKeys.add(e.fileKey);
         if (!cl.sample && e.att && e.att.url && e.att.public_id) {
           cl.sample = { url: e.att.url, public_id: e.att.public_id, original_name: e.att.original_name, mime_type: e.att.mime_type };
-          cl.isPdf = /\.pdf$/i.test(e.att.original_name || '') || /\.pdf$/i.test(e.att.public_id || '');
         }
       }
       const visualDuplicates = [];
       for (const c of phClusters) {
-        if (c.tps.size >= 2) {
+        // Один и тот же файл (имя+размер) уже в «Дублях фото» — второй раз не считаем.
+        if (c.tps.size >= 2 && c.fileKeys.size >= 2) {
           const seen = new Set();
           const recs = [];
           for (const r of c.records) {
@@ -8981,7 +9013,7 @@ app.get('/api/analytics/work-quality', authenticateToken, requirePerm('deep_anal
         const daysVals = e.records.map(r => r.days).filter(d => d != null && d >= 0);
         const minDays = daysVals.length ? Math.min(...daysVals) : null;
         if (e.fast > 0) problems.push(`Мгновенное закрытие: ${minDays === 0 ? 'в день проверки' : `через ${minDays} дн. после проверки`} (${e.fast} из ${e.closedCount}) — выездные работы за такой срок невыполнимы`);
-        if (e.batch > 0) problems.push(`Пакетное закрытие (${e.batch} шт.) — закрыто «пачкой» вместе с другими ТП за минуты`);
+        if (e.batch > 0) problems.push(`Пакетное закрытие (${e.batch} шт.) — закрыто в день, когда РЭС закрыл больше, чем успевают бригады`);
         if (e.templates.length) problems.push(`Шаблонный комментарий: «${e.templates[0]}»${e.templates.length > 1 ? ` и ещё ${e.templates.length - 1}` : ''} — тот же текст на других ТП`);
         if (e.photos.length) problems.push(`Дубль фото: ${e.photos.length === 1 ? e.photos[0] : `${e.photos.length} файл(ов)`} — то же фото приложено к другим ТП`);
         if (e.night > 0) problems.push(`Закрытий в нерабочее время: ${e.night} (до 7:00 / после 21:00)`);
@@ -8998,22 +9030,24 @@ app.get('/api/analytics/work-quality', authenticateToken, requirePerm('deep_anal
       }
       suspectTp.sort((a, b) => b.problems.length - a.problems.length || b.closedCount - a.closedCount || a.tpName.localeCompare(b.tpName, 'ru'));
 
-      // Скоринг 0..100
+      // Скоринг 0..100. Главный вес — у объективного: перепроверка по данным
+      // счётчика и дубли фото (их не объяснить). Ёмкость/пакеты/ночь — косвенные
+      // признаки (норма бригад приблизительна), весят меньше.
       let score = 0;
       const reasons = [];
       if (ratio > 2) {
-        score += 45;
-        reasons.push(`Пик закрытий ${maxTpInWindow} ТП за ${windowDays} дн. при ёмкости ${capacityLimit} — превышение в ${ratio.toFixed(1)} раза`);
+        score += 25;
+        reasons.push(`Пик закрытий ${maxTpInWindow} ТП за ${windowDays} дн. при ёмкости ${capacityLimit} (${g.brigades} бр.) — превышение в ${ratio.toFixed(1)} раза`);
       } else if (ratio > 1) {
-        score += 30;
-        reasons.push(`Пик закрытий ${maxTpInWindow} ТП за ${windowDays} дн. при ёмкости ${capacityLimit} — превышение в ${ratio.toFixed(1)} раза`);
+        score += 15;
+        reasons.push(`Пик закрытий ${maxTpInWindow} ТП за ${windowDays} дн. при ёмкости ${capacityLimit} (${g.brigades} бр.) — превышение в ${ratio.toFixed(1)} раза`);
       }
       if (batches.length > 0) {
-        score += Math.min(30, batches.length * 10);
+        score += Math.min(20, batches.length * 5);
         reasons.push(`Пакетные закрытия: ${batches.length} дн., где закрыто больше дневной ёмкости (>${dailyCap} ТП/день)`);
       }
       if (afterHoursShare > 0.3) {
-        score += 10;
+        score += 5;
         reasons.push(`Доля ночных закрытий (до 7:00 / после 21:00): ${Math.round(afterHoursShare * 100)}%`);
       }
       if (templateComments.length > 0) {
@@ -9021,14 +9055,17 @@ app.get('/api/analytics/work-quality', authenticateToken, requirePerm('deep_anal
         reasons.push(`Шаблонные комментарии: ${templateComments.length} (одинаковый текст на разных ТП)`);
       }
       if (duplicatePhotos.length > 0) {
-        score += Math.min(30, duplicatePhotos.length * 10);
+        score += Math.min(25, duplicatePhotos.length * 10);
         reasons.push(`Дубли фото: ${duplicatePhotos.length} файл(ов) встречаются на разных ТП`);
       }
       if (visualDuplicates.length > 0) {
-        score += Math.min(20, visualDuplicates.length * 10);
+        score += Math.min(15, visualDuplicates.length * 5);
         reasons.push(`Визуально одинаковые фото/сканы: ${visualDuplicates.length} групп(ы) на разных ТП`);
       }
       if (recheckFailFlag) {
+        score += 35;
+        reasons.push(`Провалы перепроверки: ${Math.round(failShare * 100)}% из ${checked} перепроверенных`);
+      } else if (failShare > 0.2 && checked >= 5) {
         score += 20;
         reasons.push(`Провалы перепроверки: ${Math.round(failShare * 100)}% из ${checked} перепроверенных`);
       }
@@ -9065,7 +9102,7 @@ app.get('/api/analytics/work-quality', authenticateToken, requirePerm('deep_anal
       rows.push({
         resId: g.resId, resName: g.resName,
         totalClosed, uniqueTp, periodDays,
-        capacity: { maxTpInWindow, windowStart: windowStart ? windowStart.toISOString() : null, capacityLimit, ratio },
+        capacity: { maxTpInWindow, windowStart: windowStart ? windowStart.toISOString() : null, capacityLimit, ratio, brigades: g.brigades },
         batches, afterHoursShare, templateComments, duplicatePhotos, visualDuplicates,
         recheck: { checked, failed, failShare },
         fast: { count: fastCount, share: fastShare, days: fastDays },
