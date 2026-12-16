@@ -2488,8 +2488,38 @@ for (let i = 0; i < files.length; i++) {
 // КОМПОНЕНТ УВЕДОМЛЕНИЙ (ИСПРАВЛЕННЫЙ!)
 // =====================================================
 
+// Отсчёт до перепроверки: «устранено» сервер засчитывает не раньше minDays
+// после мероприятий (RECHECK_MIN_DAYS). Срок берём с сервера один раз.
+let recheckMinDaysCache = null;
+function useRecheckMinDays() {
+  const [minDays, setMinDays] = useState(recheckMinDaysCache);
+  useEffect(() => {
+    if (recheckMinDaysCache != null) return;
+    api.get('/api/settings/recheck')
+      .then(r => { recheckMinDaysCache = r.data.minDays; setMinDays(r.data.minDays); })
+      .catch(() => {});
+  }, []);
+  return minDays;
+}
+function recheckWait(completedAt, minDays) {
+  if (!minDays || !completedAt) return null;
+  const ready = new Date(new Date(completedAt).getTime() + minDays * 86400000);
+  const left = Math.ceil((ready - Date.now()) / 86400000);
+  return { ready, left };
+}
+function RecheckWaitBadge({ completedAt, minDays }) {
+  const w = recheckWait(completedAt, minDays);
+  if (!w) return null;
+  return w.left > 0
+    ? <span className="recheck-wait recheck-wait--wait" title={`«Устранено» засчитывается не раньше ${minDays} дн. после мероприятий. Ошибки после работ можно загружать сразу.`}>
+        <IconClock size={14} /> До перепроверки {w.left} дн. (с {w.ready.toLocaleDateString('ru-RU')})
+      </span>
+    : <span className="recheck-wait recheck-wait--ready"><IconCheck size={14} /> Можно перепроверять</span>;
+}
+
 function Notifications({ filterType, onSectionChange, selectedRes }) {
   const openPu = usePuPanel();
+  const recheckMinDays = useRecheckMinDays();
   const [notifications, setNotifications] = useState([]);
   const [loading, setLoading] = useState(true);
   const [selectedNotification, setSelectedNotification] = useState(null);
@@ -3090,6 +3120,7 @@ const loadNotifications = useCallback(async () => {
                   <span className="label"> ПУ №:</span> <strong>{data.puNumber}</strong> | 
                   <span className="label"> Журнал с:</span> <strong>{new Date(data.checkFromDate).toLocaleDateString('ru-RU')}</strong>
                 </div>
+                <RecheckWaitBadge completedAt={data.completedAt} minDays={recheckMinDays} />
               </div>
               
               <div className="notification-actions-row">
@@ -3319,6 +3350,9 @@ const loadNotifications = useCallback(async () => {
                     </div>
                     <div className="detail-row">
                       <strong>Мероприятия выполнены:</strong> {new Date(detailsNotification.data.completedAt).toLocaleString('ru-RU')}
+                    </div>
+                    <div className="detail-row">
+                      <RecheckWaitBadge completedAt={detailsNotification.data.completedAt} minDays={recheckMinDays} />
                     </div>
                   </div>
                 </>

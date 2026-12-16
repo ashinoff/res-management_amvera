@@ -2787,6 +2787,8 @@ const RECHECK_MIN_DAYS = (() => {
   const n = Number(process.env.RECHECK_MIN_DAYS);
   return Number.isFinite(n) && n >= 0 ? n : 7;
 })();
+// Срок для фронта — счётчик «до перепроверки» в карточках АСКУЭ.
+app.get('/api/settings/recheck', authenticateToken, (req, res) => res.json({ minDays: RECHECK_MIN_DAYS }));
 
 app.post('/api/notifications/:id/complete-work', 
   authenticateToken, 

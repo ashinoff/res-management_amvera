@@ -794,6 +794,20 @@ text-align: left;
   color: var(--text);
 }
 
+/* Отсчёт до перепроверки (карточка и детали «Ожидающих проверки АСКУЭ») */
+.recheck-wait {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.recheck-wait--wait { color: var(--amber); background: var(--amber-bg); }
+.recheck-wait--ready { color: var(--green); background: var(--green-bg); }
+
 .notification-pu {
   font-size: 18px;
   color: var(--text);
